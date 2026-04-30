@@ -80,9 +80,9 @@ with st.sidebar:
 
     ball_color = st.selectbox(
         "Ball Type",
-        options=["auto", "red", "white", "pink"],
+        options=["auto", "red", "white", "pink", "tennis"],
         index=0,
-        help="Hint only — the AI detector is color-agnostic. Used for display purposes.",
+        help="For display only — the AI detector is fully color-agnostic and handles red, white, pink, and yellow tennis cricket balls automatically.",
     )
 
     sample_every = st.slider(

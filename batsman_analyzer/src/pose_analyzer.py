@@ -87,7 +87,7 @@ class PoseAnalyzer:
         options = vision.PoseLandmarkerOptions(
             base_options=base_options,
             running_mode=vision.RunningMode.VIDEO,
-            num_poses=1,
+            num_poses=3,
             min_pose_detection_confidence=0.5,
             min_pose_presence_confidence=0.5,
             min_tracking_confidence=0.5,
@@ -99,11 +99,53 @@ class PoseAnalyzer:
     def _detect(self, frame: np.ndarray, frame_number: int):
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-        # Use frame_number as timestamp_ms (monotonic)
         result = self.detector.detect_for_video(mp_image, int(frame_number * 33))
-        if result.pose_landmarks:
-            return result.pose_landmarks[0]  # first detected pose
-        return None
+        return self._select_batsman_pose(result.pose_landmarks)
+
+    def _select_batsman_pose(self, pose_landmarks_list):
+        """
+        From up to 3 detected poses, pick the batsman.
+
+        The batsman stands at the crease — horizontally centered in a side-on
+        camera, feet near the bottom of the frame, body fully upright.
+        A wicket keeper crouches (smaller nose-to-ankle span); an umpire
+        stands to the side (feet far from horizontal center).
+        """
+        if not pose_landmarks_list:
+            return None
+        if len(pose_landmarks_list) == 1:
+            return pose_landmarks_list[0]
+
+        best = None
+        best_score = float("-inf")
+
+        for landmarks in pose_landmarks_list:
+            la = landmarks[PoseLandmark.LEFT_ANKLE.value]
+            ra = landmarks[PoseLandmark.RIGHT_ANKLE.value]
+            nose = landmarks[PoseLandmark.NOSE.value]
+            lh = landmarks[PoseLandmark.LEFT_HIP.value]
+            rh = landmarks[PoseLandmark.RIGHT_HIP.value]
+
+            avg_foot_x = (la.x + ra.x) / 2
+            avg_foot_y = (la.y + ra.y) / 2
+
+            # 1. Horizontal center — batsman is near the middle of the frame
+            center_score = 1.0 - 2.0 * abs(avg_foot_x - 0.5)
+
+            # 2. Feet near the ground — batsman's feet are low in the frame
+            foot_low_score = avg_foot_y
+
+            # 3. Upright body — large vertical span from nose to feet
+            #    Keeper crouches → small span; umpire may be partly off-frame
+            body_span = avg_foot_y - nose.y
+            upright_score = min(1.0, max(0.0, body_span / 0.55))
+
+            score = 0.4 * center_score + 0.3 * foot_low_score + 0.3 * upright_score
+            if score > best_score:
+                best_score = score
+                best = landmarks
+
+        return best
 
     def analyze_frame(self, frame: np.ndarray, frame_number: int) -> Optional[StanceMetrics]:
         landmarks = self._detect(frame, frame_number)
