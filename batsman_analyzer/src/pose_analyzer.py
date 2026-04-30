@@ -1,28 +1,64 @@
+import os
+import urllib.request
+from pathlib import Path
+
 import cv2
-import mediapipe as mp
 import numpy as np
+import mediapipe as mp
+from mediapipe.tasks import python as mp_tasks
+from mediapipe.tasks.python import vision
+from mediapipe.tasks.python.vision.pose_landmarker import PoseLandmark
 from dataclasses import dataclass, field
 from typing import Optional, List
 
-mp_pose = mp.solutions.pose
-mp_drawing = mp.solutions.drawing_utils
-mp_drawing_styles = mp.solutions.drawing_styles
+
+# Pose connections (subset of MediaPipe's full skeleton, sufficient for visualization)
+POSE_CONNECTIONS = [
+    # Face
+    (0, 1), (1, 2), (2, 3), (3, 7), (0, 4), (4, 5), (5, 6), (6, 8),
+    # Torso
+    (11, 12), (11, 23), (12, 24), (23, 24),
+    # Left arm
+    (11, 13), (13, 15),
+    # Right arm
+    (12, 14), (14, 16),
+    # Left leg
+    (23, 25), (25, 27), (27, 29), (29, 31),
+    # Right leg
+    (24, 26), (26, 28), (28, 30), (30, 32),
+]
+
+
+MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+    "pose_landmarker_full/float16/1/pose_landmarker_full.task"
+)
+MODEL_PATH = Path(__file__).parent.parent / ".cache" / "pose_landmarker_full.task"
+
+
+def _ensure_model() -> str:
+    if MODEL_PATH.exists():
+        return str(MODEL_PATH)
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Downloading MediaPipe pose model to {MODEL_PATH}…")
+    urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
+    return str(MODEL_PATH)
 
 
 @dataclass
 class StanceMetrics:
     frame_number: int
-    stance_width: float          # normalized ankle-to-ankle distance
-    head_stability_x: float      # head x position (normalized)
-    head_stability_y: float      # head y position (normalized)
-    shoulder_angle: float        # degrees from horizontal
-    hip_angle: float             # degrees from horizontal
-    weight_distribution: float   # -1 (back) to 1 (forward)
-    bat_position_x: float        # normalized wrist x
-    bat_position_y: float        # normalized wrist y
-    front_knee_angle: float      # degrees
-    back_knee_angle: float       # degrees
-    body_lean: float             # forward/backward lean angle
+    stance_width: float
+    head_stability_x: float
+    head_stability_y: float
+    shoulder_angle: float
+    hip_angle: float
+    weight_distribution: float
+    bat_position_x: float
+    bat_position_y: float
+    front_knee_angle: float
+    back_knee_angle: float
+    body_lean: float
     pose_detected: bool = True
 
 
@@ -30,15 +66,15 @@ class StanceMetrics:
 class AggregatedStance:
     avg_stance_width: float
     stance_width_variance: float
-    head_stability_score: float      # 0-10
+    head_stability_score: float
     avg_weight_distribution: float
     weight_distribution_variance: float
     avg_shoulder_angle: float
     avg_hip_angle: float
     avg_front_knee_angle: float
-    avg_bat_height: float            # 0=low, 1=high
-    body_lean_consistency: float     # 0-10
-    overall_consistency_score: float # 0-10
+    avg_bat_height: float
+    body_lean_consistency: float
+    overall_consistency_score: float
     frames_with_pose: int
     total_frames: int
     warnings: List[str] = field(default_factory=list)
@@ -46,22 +82,35 @@ class AggregatedStance:
 
 class PoseAnalyzer:
     def __init__(self):
-        self.pose = mp_pose.Pose(
-            static_image_mode=False,
-            model_complexity=2,
-            smooth_landmarks=True,
-            enable_segmentation=False,
-            min_detection_confidence=0.5,
+        model_path = _ensure_model()
+        base_options = mp_tasks.BaseOptions(model_asset_path=model_path)
+        options = vision.PoseLandmarkerOptions(
+            base_options=base_options,
+            running_mode=vision.RunningMode.VIDEO,
+            num_poses=1,
+            min_pose_detection_confidence=0.5,
+            min_pose_presence_confidence=0.5,
             min_tracking_confidence=0.5,
         )
+        self.detector = vision.PoseLandmarker.create_from_options(options)
         self.metrics_history: List[StanceMetrics] = []
+        self._last_landmarks = None
+
+    def _detect(self, frame: np.ndarray, frame_number: int):
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        # Use frame_number as timestamp_ms (monotonic)
+        result = self.detector.detect_for_video(mp_image, int(frame_number * 33))
+        if result.pose_landmarks:
+            return result.pose_landmarks[0]  # first detected pose
+        return None
 
     def analyze_frame(self, frame: np.ndarray, frame_number: int) -> Optional[StanceMetrics]:
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        results = self.pose.process(rgb)
+        landmarks = self._detect(frame, frame_number)
+        self._last_landmarks = landmarks
 
-        if not results.pose_landmarks:
-            return StanceMetrics(
+        if not landmarks:
+            metrics = StanceMetrics(
                 frame_number=frame_number,
                 stance_width=0, head_stability_x=0, head_stability_y=0,
                 shoulder_angle=0, hip_angle=0, weight_distribution=0,
@@ -69,46 +118,40 @@ class PoseAnalyzer:
                 front_knee_angle=0, back_knee_angle=0,
                 body_lean=0, pose_detected=False,
             )
+            self.metrics_history.append(metrics)
+            return metrics
 
-        lm = results.pose_landmarks.landmark
-        L = mp_pose.PoseLandmark
+        def pt(idx: int) -> np.ndarray:
+            lm = landmarks[idx]
+            return np.array([lm.x, lm.y])
 
-        def pt(landmark):
-            return np.array([lm[landmark].x, lm[landmark].y])
+        left_ankle    = pt(PoseLandmark.LEFT_ANKLE.value)
+        right_ankle   = pt(PoseLandmark.RIGHT_ANKLE.value)
+        left_shoulder = pt(PoseLandmark.LEFT_SHOULDER.value)
+        right_shoulder = pt(PoseLandmark.RIGHT_SHOULDER.value)
+        left_hip   = pt(PoseLandmark.LEFT_HIP.value)
+        right_hip  = pt(PoseLandmark.RIGHT_HIP.value)
+        left_knee  = pt(PoseLandmark.LEFT_KNEE.value)
+        right_knee = pt(PoseLandmark.RIGHT_KNEE.value)
+        left_wrist  = pt(PoseLandmark.LEFT_WRIST.value)
+        right_wrist = pt(PoseLandmark.RIGHT_WRIST.value)
+        nose = pt(PoseLandmark.NOSE.value)
 
-        left_ankle  = pt(L.LEFT_ANKLE)
-        right_ankle = pt(L.RIGHT_ANKLE)
-        left_shoulder  = pt(L.LEFT_SHOULDER)
-        right_shoulder = pt(L.RIGHT_SHOULDER)
-        left_hip  = pt(L.LEFT_HIP)
-        right_hip = pt(L.RIGHT_HIP)
-        left_knee  = pt(L.LEFT_KNEE)
-        right_knee = pt(L.RIGHT_KNEE)
-        left_wrist  = pt(L.LEFT_WRIST)
-        right_wrist = pt(L.RIGHT_WRIST)
-        nose = pt(L.NOSE)
-
-        # Stance width
         stance_width = float(np.linalg.norm(left_ankle - right_ankle))
 
-        # Shoulder angle
         d = right_shoulder - left_shoulder
         shoulder_angle = float(np.degrees(np.arctan2(d[1], d[0])))
 
-        # Hip angle
         d = right_hip - left_hip
         hip_angle = float(np.degrees(np.arctan2(d[1], d[0])))
 
-        # Weight distribution: positive = forward, negative = back
         feet_mid_x = float((left_ankle[0] + right_ankle[0]) / 2)
-        hip_mid_x  = float((left_hip[0]  + right_hip[0])  / 2)
+        hip_mid_x  = float((left_hip[0] + right_hip[0]) / 2)
         weight_distribution = float((hip_mid_x - feet_mid_x) * 10)
 
-        # Bat position (average wrist)
         bat_x = float((left_wrist[0] + right_wrist[0]) / 2)
         bat_y = float((left_wrist[1] + right_wrist[1]) / 2)
 
-        # Front knee angle (left leg assumed front for right-handed batsman)
         def knee_angle(hip, knee, ankle):
             v1 = hip - knee
             v2 = ankle - knee
@@ -118,7 +161,6 @@ class PoseAnalyzer:
         front_knee_angle = knee_angle(left_hip, left_knee, left_ankle)
         back_knee_angle  = knee_angle(right_hip, right_knee, right_ankle)
 
-        # Body lean
         shoulder_mid = (left_shoulder + right_shoulder) / 2
         hip_mid      = (left_hip + right_hip) / 2
         d = shoulder_mid - hip_mid
@@ -143,16 +185,26 @@ class PoseAnalyzer:
         return metrics
 
     def get_annotated_frame(self, frame: np.ndarray) -> np.ndarray:
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        results = self.pose.process(rgb)
+        """Draws skeleton from the most recently-analyzed frame's landmarks."""
         annotated = frame.copy()
-        if results.pose_landmarks:
-            mp_drawing.draw_landmarks(
-                annotated,
-                results.pose_landmarks,
-                mp_pose.POSE_CONNECTIONS,
-                landmark_drawing_spec=mp_drawing_styles.get_default_pose_landmarks_style(),
-            )
+        if not self._last_landmarks:
+            return annotated
+
+        h, w = annotated.shape[:2]
+        landmarks = self._last_landmarks
+
+        # Draw connections
+        for a, b in POSE_CONNECTIONS:
+            la, lb = landmarks[a], landmarks[b]
+            pa = (int(la.x * w), int(la.y * h))
+            pb = (int(lb.x * w), int(lb.y * h))
+            cv2.line(annotated, pa, pb, (245, 117, 66), 2)
+
+        # Draw landmarks
+        for lm in landmarks:
+            cx, cy = int(lm.x * w), int(lm.y * h)
+            cv2.circle(annotated, (cx, cy), 4, (245, 66, 230), -1)
+
         return annotated
 
     def aggregate(self) -> Optional[AggregatedStance]:
@@ -169,15 +221,12 @@ class PoseAnalyzer:
         weights = [m.weight_distribution for m in detected]
         body_leans = [m.body_lean for m in detected]
 
-        # Head stability: lower variance = higher score
         head_var = s(head_x) + s(head_y)
         head_stability_score = float(max(0, min(10, 10 - head_var * 100)))
 
-        # Body lean consistency
         lean_std = s(body_leans)
         lean_consistency = float(max(0, min(10, 10 - lean_std * 0.5)))
 
-        # Overall consistency
         stance_var = s(stance_widths)
         weight_var = s(weights)
         overall = float(np.mean([
@@ -218,7 +267,7 @@ class PoseAnalyzer:
             avg_shoulder_angle=float(np.mean([m.shoulder_angle for m in detected])),
             avg_hip_angle=float(np.mean([m.hip_angle for m in detected])),
             avg_front_knee_angle=avg_knee,
-            avg_bat_height=float(1 - avg_bat_y),  # invert: lower y = higher position
+            avg_bat_height=float(1 - avg_bat_y),
             body_lean_consistency=lean_consistency,
             overall_consistency_score=overall,
             frames_with_pose=len(detected),
@@ -227,4 +276,4 @@ class PoseAnalyzer:
         )
 
     def close(self):
-        self.pose.close()
+        self.detector.close()
