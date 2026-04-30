@@ -82,7 +82,7 @@ with st.sidebar:
         "Ball Type",
         options=["auto", "red", "white", "pink"],
         index=0,
-        help="Select the ball color for better detection accuracy.",
+        help="Hint only — the AI detector is color-agnostic. Used for display purposes.",
     )
 
     sample_every = st.slider(
@@ -119,7 +119,7 @@ with st.sidebar:
 
     st.divider()
     st.caption(
-        "CricketIQ uses MediaPipe for pose estimation, OpenCV for ball tracking, "
+        "CricketIQ uses MediaPipe for pose estimation, YOLOv8 AI for ball tracking, "
         "and Claude claude-opus-4-7 for AI coaching."
     )
 

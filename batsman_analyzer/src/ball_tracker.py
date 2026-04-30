@@ -3,6 +3,12 @@ import numpy as np
 from dataclasses import dataclass, field
 from typing import Optional, List, Tuple
 
+# YOLOv8 COCO class index for "sports ball" (covers cricket / tennis / soccer balls)
+_COCO_SPORTS_BALL = 32
+_YOLO_MODEL = "yolov8n.pt"   # ~6 MB, auto-downloaded by ultralytics on first use
+_YOLO_CONF  = 0.20            # low threshold — cricket balls are small
+_TRACKER_MAX_MISS = 6         # frames without YOLO before giving up on CSRT
+
 
 @dataclass
 class BallDetection:
@@ -11,6 +17,7 @@ class BallDetection:
     radius: float     # normalized
     confidence: float
     frame_number: int
+    source: str = "yolo"   # "yolo" | "tracker"
 
 
 @dataclass
@@ -41,97 +48,80 @@ LENGTH_LABELS = {
 }
 
 
+def _load_yolo():
+    """Load YOLOv8-nano; ultralytics downloads the weights automatically."""
+    try:
+        from ultralytics import YOLO
+        return YOLO(_YOLO_MODEL)
+    except ImportError as exc:
+        raise ImportError(
+            "ultralytics is required for AI ball tracking: "
+            "pip install ultralytics>=8.0.0"
+        ) from exc
+
+
 class BallTracker:
+    """
+    AI-powered cricket ball tracker.
+
+    Detection pipeline:
+      1. YOLOv8-nano predicts 'sports ball' bounding boxes for the frame.
+      2. Highest-confidence detection is converted to a BallDetection.
+      3. When YOLO misses (ball partially occluded / blurred), a CSRT visual
+         tracker fills the gap for up to _TRACKER_MAX_MISS consecutive frames.
+      4. If CSRT also loses the ball the tracker is reset and we wait for the
+         next YOLO hit.
+
+    The `ball_color` parameter is accepted for API compatibility but is no
+    longer used — the neural detector is color-agnostic.
+    """
+
     def __init__(self, ball_color: str = "auto"):
-        self.ball_color = ball_color
+        self.ball_color = ball_color   # kept for caller compatibility
         self.detections: List[BallDetection] = []
+        self._model = _load_yolo()
+        self._cv_tracker = None
+        self._tracking = False
+        self._missed = 0
 
-        # Red ball HSV ranges
-        self._red1_lo = np.array([0,   120, 70])
-        self._red1_hi = np.array([10,  255, 255])
-        self._red2_lo = np.array([160, 120, 70])
-        self._red2_hi = np.array([180, 255, 255])
-
-        # White ball HSV ranges
-        self._white_lo = np.array([0,   0, 200])
-        self._white_hi = np.array([180, 30, 255])
-
-        # Pink ball HSV ranges
-        self._pink_lo = np.array([140, 50, 150])
-        self._pink_hi = np.array([170, 255, 255])
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
 
     def detect_ball(self, frame: np.ndarray, frame_number: int) -> Optional[BallDetection]:
-        h, w = frame.shape[:2]
-        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        det = self._yolo_detect(frame, frame_number)
 
-        # Build mask based on selected color
-        if self.ball_color == "red" or self.ball_color == "auto":
-            m1 = cv2.inRange(hsv, self._red1_lo, self._red1_hi)
-            m2 = cv2.inRange(hsv, self._red2_lo, self._red2_hi)
-            mask = cv2.bitwise_or(m1, m2)
-        elif self.ball_color == "white":
-            mask = cv2.inRange(hsv, self._white_lo, self._white_hi)
-        elif self.ball_color == "pink":
-            mask = cv2.inRange(hsv, self._pink_lo, self._pink_hi)
-        else:
-            mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+        if det:
+            self._init_csrt(frame, det)
+            self._missed = 0
+            self.detections.append(det)
+            return det
 
-        if self.ball_color == "auto":
-            white_mask = cv2.inRange(hsv, self._white_lo, self._white_hi)
-            mask = cv2.bitwise_or(mask, white_mask)
+        # YOLO missed — try CSRT tracker
+        if self._tracking and self._missed < _TRACKER_MAX_MISS:
+            det = self._csrt_update(frame, frame_number)
+            if det:
+                self._missed += 1
+                self.detections.append(det)
+                return det
 
-        # Clean up mask
-        kernel = np.ones((5, 5), np.uint8)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        best: Optional[BallDetection] = None
-        best_score = 0.0
-
-        for cnt in contours:
-            area = cv2.contourArea(cnt)
-            if area < 20 or area > 5000:
-                continue
-
-            peri = cv2.arcLength(cnt, True)
-            if peri == 0:
-                continue
-            circularity = 4 * np.pi * area / (peri * peri)
-            if circularity < 0.4:
-                continue
-
-            (cx, cy), radius = cv2.minEnclosingCircle(cnt)
-            min_dim = min(w, h)
-            norm_radius = radius / min_dim
-
-            if not (0.005 < norm_radius < 0.08):
-                continue
-
-            score = circularity * min(1.0, area / 300)
-            if score > best_score:
-                best_score = score
-                best = BallDetection(
-                    x=float(cx / w),
-                    y=float(cy / h),
-                    radius=norm_radius,
-                    confidence=float(circularity),
-                    frame_number=frame_number,
-                )
-
-        if best:
-            self.detections.append(best)
-        return best
+        self._missed += 1
+        if self._missed >= _TRACKER_MAX_MISS:
+            self._tracking = False
+        return None
 
     def draw_detection(self, frame: np.ndarray, detection: BallDetection) -> np.ndarray:
         h, w = frame.shape[:2]
         cx = int(detection.x * w)
         cy = int(detection.y * h)
-        r  = int(detection.radius * min(w, h))
+        r  = max(6, int(detection.radius * min(w, h)))
         annotated = frame.copy()
-        cv2.circle(annotated, (cx, cy), r, (0, 255, 255), 2)
+        color = (0, 255, 255) if detection.source == "yolo" else (0, 165, 255)
+        cv2.circle(annotated, (cx, cy), r, color, 2)
         cv2.circle(annotated, (cx, cy), 3, (0, 0, 255), -1)
+        label = f"{detection.source} {detection.confidence:.2f}"
+        cv2.putText(annotated, label, (cx + r + 2, cy),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
         return annotated
 
     def analyze_trajectory(self) -> DeliveryAnalysis:
@@ -143,14 +133,14 @@ class BallTracker:
 
         dets = sorted(self.detections, key=lambda d: d.frame_number)
 
-        # Find bounce point (y reaches local maximum, i.e. ball is lowest on screen)
+        # Bounce point — y reaches a local maximum (ball lowest on screen)
         bounce_point = None
         for i in range(1, len(dets) - 1):
-            if dets[i].y > dets[i-1].y and dets[i].y > dets[i+1].y:
+            if dets[i].y > dets[i - 1].y and dets[i].y > dets[i + 1].y:
                 bounce_point = (dets[i].x, dets[i].y)
                 break
 
-        # Delivery line from average x in last 40% of trajectory
+        # Delivery line from average x in last 40 % of trajectory
         cut = max(1, int(len(dets) * 0.6))
         avg_x = float(np.mean([d.x for d in dets[cut:]]))
 
@@ -165,7 +155,7 @@ class BallTracker:
         else:
             line = "wide_leg"
 
-        # Delivery length from bounce point y (higher y = ball lands closer to batsman)
+        # Delivery length from bounce-point y
         if bounce_point:
             bp_y = bounce_point[1]
             if bp_y < 0.35:
@@ -179,19 +169,18 @@ class BallTracker:
             else:
                 length = "short"
         else:
-            # Estimate from trajectory steepness
-            if len(dets) >= 2:
-                dy = dets[-1].y - dets[0].y
-                if dy < 0.1:
-                    length = "full_toss"
-                elif dy < 0.3:
-                    length = "full"
-                else:
-                    length = "good_length"
+            dy = dets[-1].y - dets[0].y if len(dets) >= 2 else 0
+            if dy < 0.1:
+                length = "full_toss"
+            elif dy < 0.3:
+                length = "full"
             else:
-                length = "unknown"
+                length = "good_length"
 
-        confidence = float(np.mean([d.confidence for d in dets]))
+        # Weight YOLO detections higher than tracker in confidence
+        confs = [d.confidence if d.source == "yolo" else d.confidence * 0.6
+                 for d in dets]
+        confidence = float(np.mean(confs))
 
         return DeliveryAnalysis(
             delivery_line=line,
@@ -203,3 +192,73 @@ class BallTracker:
 
     def reset(self):
         self.detections = []
+        self._cv_tracker = None
+        self._tracking = False
+        self._missed = 0
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _yolo_detect(self, frame: np.ndarray, frame_number: int) -> Optional[BallDetection]:
+        h, w = frame.shape[:2]
+        results = self._model.predict(
+            frame, verbose=False,
+            classes=[_COCO_SPORTS_BALL],
+            conf=_YOLO_CONF,
+        )
+
+        best: Optional[BallDetection] = None
+        best_conf = 0.0
+
+        for r in results:
+            for box in r.boxes:
+                conf = float(box.conf[0])
+                if conf <= best_conf:
+                    continue
+                x1, y1, x2, y2 = (float(v) for v in box.xyxy[0])
+                cx = (x1 + x2) / 2
+                cy = (y1 + y2) / 2
+                radius = ((x2 - x1) + (y2 - y1)) / 4
+                best_conf = conf
+                best = BallDetection(
+                    x=cx / w,
+                    y=cy / h,
+                    radius=radius / min(w, h),
+                    confidence=conf,
+                    frame_number=frame_number,
+                    source="yolo",
+                )
+
+        return best
+
+    def _init_csrt(self, frame: np.ndarray, det: BallDetection):
+        h, w = frame.shape[:2]
+        r  = max(8, det.radius * min(w, h))
+        cx = det.x * w
+        cy = det.y * h
+        bbox = (int(cx - r), int(cy - r), int(2 * r), int(2 * r))
+        self._cv_tracker = cv2.TrackerCSRT_create()
+        self._cv_tracker.init(frame, bbox)
+        self._tracking = True
+
+    def _csrt_update(self, frame: np.ndarray, frame_number: int) -> Optional[BallDetection]:
+        if self._cv_tracker is None:
+            return None
+        ok, bbox = self._cv_tracker.update(frame)
+        if not ok:
+            self._tracking = False
+            return None
+        h, w = frame.shape[:2]
+        x, y, bw, bh = bbox
+        cx = x + bw / 2
+        cy = y + bh / 2
+        radius = (bw + bh) / 4
+        return BallDetection(
+            x=cx / w,
+            y=cy / h,
+            radius=radius / min(w, h),
+            confidence=0.45,
+            frame_number=frame_number,
+            source="tracker",
+        )
